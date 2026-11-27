@@ -23,7 +23,7 @@ Topics include broken kubelets, container runtimes and control-plane static pods
 ## Install
 
 ```bash
-git clone <this repo> cka-lab && cd cka-lab
+git clone https://github.com/davidhfrankelcodes/cka-practice-lab.git cka-lab && cd cka-lab
 ./install.sh          # kind, kubectl, helm -> ~/.local/bin (pinned, checksum-verified)
 source profile        # k alias, completion, $do, `ssh <node>`, puts `cka` on PATH
 cka up                # create the cluster (5-15 min the first time: it pre-pulls practice images)
