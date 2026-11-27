@@ -1,0 +1,12 @@
+# CKA practice lab: 1 control plane + 2 workers, built by kubeadm inside Docker.
+# Node names (cka-control-plane, cka-worker, cka-worker2) are used by the questions; don't rename.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: cka
+nodes:
+  - role: control-plane
+    extraPortMappings:          # NodePort 30080 is reachable from the host at localhost:30080
+      - containerPort: 30080
+        hostPort: 30080
+  - role: worker
+  - role: worker

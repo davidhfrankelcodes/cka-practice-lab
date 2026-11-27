@@ -1,0 +1,213 @@
+#!/usr/bin/env bash
+# cka: CKA practice lab. Run `cka help` for usage.
+set -euo pipefail
+ROOT=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+CLUSTER=cka
+QS=$ROOT/questions
+STATE=$ROOT/.cka
+mkdir -p "$STATE" "$ROOT/answers"
+touch "$STATE/progress" "$STATE/dirty"
+
+GATEWAY_API_VERSION=v1.7.0
+IMAGES="nginx:1.27 nginx:1.28 busybox:1.37 httpd:2.4 redis:7.4"
+DOMAINS=("Troubleshooting:30" "Cluster Architecture:25" "Services & Networking:20" "Workloads & Scheduling:15" "Storage:10")
+
+say()  { printf '\033[1m==> %s\033[0m\n' "$*"; }
+die()  { echo "error: $*" >&2; exit 1; }
+
+# ---------------------------------------------------------------- questions
+qdir() {
+  [[ $1 =~ ^[0-9]+$ ]] || die "not a question number: $1"
+  local d; d=$(compgen -G "$QS/$(printf %03d "$((10#$1))")-*" | head -1) || true
+  [[ -n $d ]] || die "no question $1"; echo "$d"
+}
+meta() { awk -v k="$2" 'NR==1&&/^---$/{f=1;next} f&&/^---$/{exit} f{i=index($0,":"); if(substr($0,1,i-1)==k){v=substr($0,i+1); sub(/^ +/,"",v); print v}}' "$1/question.md"; }
+body() { awk 'NR==1&&/^---$/{f=1;next} f&&/^---$/{f=0;next} !f' "$1/question.md"; }
+all_ids() { for d in "$QS"/[0-9][0-9][0-9]-*/; do basename "$d" | cut -d- -f1; done; }
+status_of() { awk -F'\t' -v id="$1" '$1==id{s=$2} END{print s}' "$STATE/progress"; }
+record() { { grep -v "^$1"$'\t' "$STATE/progress" || true; printf '%s\t%s\t%s\n' "$1" "$2" "$(date +%F)"; } >"$STATE/progress.tmp"; mv "$STATE/progress.tmp" "$STATE/progress"; }
+current() { [[ -s $STATE/current ]] || die "no current question; run: cka start <n>"; cat "$STATE/current"; }
+
+cleanup_dirty() {   # tear down questions started earlier (namespaces + global changes)
+  local id d
+  for id in $(sort -u "$STATE/dirty"); do
+    d=$(qdir "$id")
+    for ns in $(meta "$d" namespaces); do kubectl delete ns "$ns" --ignore-not-found --wait=false >/dev/null 2>&1 || true; done
+    [[ -x $d/cleanup.sh ]] && { "$d/cleanup.sh" >/dev/null 2>&1 || echo "warning: cleanup for Q$id failed"; }
+  done
+  : >"$STATE/dirty"
+}
+run_setup() { local d; d=$(qdir "$1"); echo "$1" >>"$STATE/dirty"; "$d/setup.sh"; }
+
+show() {
+  local d; d=$(qdir "$1")
+  echo; body "$d"; echo
+  echo "Weight: $(meta "$d" weight)%  ·  Suggested time: $(meta "$d" minutes) min"
+  echo "Answer files: $ROOT/answers/$1/"
+  echo "Check with: cka check   ·   Solution: cka solution"
+}
+
+pick() {   # resolve n | next | random
+  case $1 in
+    next)   for id in $(all_ids); do [[ $(status_of "$id") == pass ]] || { echo "$id"; return; }; done; die "all questions passed 🎉" ;;
+    random) local ids; ids=$(for id in $(all_ids); do [[ $(status_of "$id") == pass ]] || echo "$id"; done)
+            [[ -n $ids ]] || ids=$(all_ids); shuf -n1 <<<"$ids" ;;
+    *)      basename "$(qdir "$1")" | cut -d- -f1 ;;
+  esac
+}
+
+cmd_start() {
+  [[ -s $STATE/exam/ids ]] && die "an exam is in progress (cka exam grade | cka exam abort)"
+  local id; id=$(pick "${1:-next}")
+  say "Cleaning up earlier questions"; cleanup_dirty
+  say "Setting up Q$id"; run_setup "$id"
+  echo "$id" >"$STATE/current"
+  [[ -n $(status_of "$id") ]] || record "$id" started
+  show "$id"
+}
+
+cmd_check() {
+  local id d; id=$(pick "${1:-$(current)}"); d=$(qdir "$id")
+  if timeout 300 "$d/check.sh" </dev/null; then record "$id" pass; echo "Q$id passed 🎉"; else [[ $(status_of "$id") == pass ]] || record "$id" fail; return 1; fi
+}
+
+cmd_list() {
+  local id d st mark pass=0 total=0 dom
+  for entry in "${DOMAINS[@]}"; do
+    dom=${entry%%:*}; echo; printf '\033[1m%s (%s%% of exam)\033[0m\n' "$dom" "${entry##*:}"
+    for id in $(all_ids); do
+      d=$(qdir "$id"); [[ $(meta "$d" domain) == "$dom" ]] || continue
+      st=$(status_of "$id"); total=$((total+1))
+      case $st in pass) mark="✅"; pass=$((pass+1));; fail) mark="❌";; started) mark="… ";; *) mark="  ";; esac
+      printf '  %s %s  %s\n' "$mark" "$id" "$(meta "$d" title)"
+    done
+  done
+  echo; echo "Passed $pass/$total   (✅ passed  ❌ failed last check  … started)"
+}
+
+# ---------------------------------------------------------------- exam mode
+cmd_exam() {
+  local sub=${1:-start}; shift || true
+  local E=$STATE/exam; mkdir -p "$E"
+  case $sub in
+    start)
+      [[ -s $E/ids ]] && die "exam already running (cka exam status | grade | abort)"
+      local n=${1:-16} minutes=${2:-120} picked=() used=" " entry dom quota id d ex
+      for entry in "${DOMAINS[@]}"; do
+        dom=${entry%%:*}; quota=$(( (n * ${entry##*:} + 50) / 100 )); ((quota>0)) || quota=1
+        for id in $(for i in $(all_ids); do [[ $(meta "$(qdir "$i")" domain) == "$dom" ]] && echo "$i"; done | shuf); do
+          ((quota>0)) || break
+          d=$(qdir "$id"); ex=$(meta "$d" exclusive)
+          local clash=0 t; for t in $ex; do [[ $used == *" $t "* ]] && clash=1; done
+          ((clash)) && continue; for t in $ex; do used+="$t "; done
+          picked+=("$id"); quota=$((quota-1))
+        done
+      done
+      say "Cleaning up earlier questions"; cleanup_dirty
+      say "Setting up ${#picked[@]} questions (node and control-plane faults last)"
+      # order: plain questions, then node/DNS faults, then control-plane faults (which take the API down)
+      local ordered ex rank; ordered=$(for id in "${picked[@]}"; do ex=$(meta "$(qdir "$id")" exclusive)
+          case $ex in *control-plane*) rank=2 ;; "") rank=0 ;; *) rank=1 ;; esac; echo "$rank $id"; done | sort | cut -d' ' -f2)
+      local failed=(); for id in $ordered; do run_setup "$id" || failed+=("$id"); done
+      ((${#failed[@]})) && echo "warning: setup failed for ${failed[*]}; those questions may not be gradable" 
+      printf '%s\n' "${picked[@]}" | sort >"$E/ids"; date +%s >"$E/start"; echo "$minutes" >"$E/minutes"
+      { echo "# CKA mock exam: ${#picked[@]} questions, $minutes minutes"; echo; echo "Started $(date). Pass mark: 66%."; echo
+        local i=1; for id in $(cat "$E/ids"); do d=$(qdir "$id")
+          echo "---"; echo; echo "## Question $i (Q$id) · weight $(meta "$d" weight)%"; body "$d" | sed '1{/^# /d}'; echo; i=$((i+1)); done; } >"$ROOT/answers/exam.md"
+      echo; echo "Exam ready: $ROOT/answers/exam.md"
+      echo "Time limit $minutes min. When done: cka exam grade" ;;
+    status)
+      [[ -s $E/ids ]] || die "no exam running"
+      local el=$(( ($(date +%s) - $(cat "$E/start")) / 60 )); echo "Elapsed ${el} min of $(cat "$E/minutes")" ;;
+    grade)
+      [[ -s $E/ids ]] || die "no exam running"
+      local got=0 max=0 w id d el; el=$(( ($(date +%s) - $(cat "$E/start")) / 60 ))
+      for id in $(cat "$E/ids"); do d=$(qdir "$id"); w=$(meta "$d" weight); max=$((max+w))
+        if timeout 300 "$d/check.sh" </dev/null >"$STATE/logs/$id-exam-check.log" 2>&1; then got=$((got+w)); record "$id" pass; printf '  ✅ Q%s  %2s%%  %s\n' "$id" "$w" "$(meta "$d" title)"
+        else record "$id" fail; printf '  ❌ Q%s  %2s%%  %s\n' "$id" "$w" "$(meta "$d" title)"; fi; done
+      local pct=$(( got * 100 / max ))
+      echo; echo "Score: $pct%  ($got/$max weighted)  ·  time used: ${el} min of $(cat "$E/minutes")"
+      ((pct >= 66)) && echo "PASS 🎉" || echo "FAIL (pass mark 66%)"
+      echo "Per-question details: cka check <n>"
+      mkdir -p "$STATE/exam-history"; { date +%F; echo "$pct%"; cat "$E/ids"; } >"$STATE/exam-history/$(date +%s)"; rm -rf "$E" ;;
+    abort) rm -rf "$E"; echo "exam aborted (run 'cka cleanup' to tear it down)" ;;
+    *) die "usage: cka exam start [questions] [minutes] | status | grade | abort" ;;
+  esac
+}
+
+# ---------------------------------------------------------------- cluster
+addons() {   # post-create setup; safe to re-run
+  say "Installing exam tooling on nodes: vim, nano, sudo, etcdctl (1-2 min)"
+  for n in $(kind get nodes --name "$CLUSTER"); do
+    ( docker exec "$n" bash -c '
+        command -v vim >/dev/null && command -v sudo >/dev/null || {
+          apt-get update -qq >/dev/null 2>&1   # a broken updates/security mirror must not block packages from main
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq vim nano less sudo >/dev/null 2>&1 ||
+            echo "    warning: $(hostname): could not install vim/nano/less/sudo" >&2; }
+        grep -q KUBECONFIG /root/.bashrc 2>/dev/null || echo "[ -f /etc/kubernetes/admin.conf ] && export KUBECONFIG=/etc/kubernetes/admin.conf" >>/root/.bashrc
+        id=$(crictl ps --name etcd -q 2>/dev/null | head -1)
+        [ -n "$id" ] && [ ! -x /usr/local/bin/etcdctl ] && for b in etcdctl etcdutl; do
+          cp /run/containerd/io.containerd.runtime.v2.task/k8s.io/$id/rootfs/usr/local/bin/$b /usr/local/bin/; done
+        true' && echo "    $n: ready" ) &
+  done; wait
+  say "Pre-pulling practice images on nodes"
+  for n in $(kind get nodes --name "$CLUSTER"); do
+    ( for i in $IMAGES; do docker exec "$n" crictl pull "docker.io/library/$i" >/dev/null 2>&1 || echo "    warning: $n could not pull $i"; done; echo "    $n: images pulled" ) &
+  done; wait
+  say "Installing metrics-server and Gateway API CRDs ($GATEWAY_API_VERSION)"
+  kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml >/dev/null
+  kubectl -n kube-system get deploy metrics-server -o jsonpath='{.spec.template.spec.containers[0].args}' | grep -q kubelet-insecure-tls ||
+    kubectl -n kube-system patch deploy metrics-server --type=json \
+      -p '[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]' >/dev/null
+  kubectl apply --server-side -f "https://github.com/kubernetes-sigs/gateway-api/releases/download/$GATEWAY_API_VERSION/standard-install.yaml" >/dev/null
+  say "Waiting for nodes and metrics-server"
+  kubectl wait --for=condition=Ready nodes --all --timeout=180s
+  kubectl -n kube-system rollout status deploy/metrics-server --timeout=180s
+}
+cluster_up() {
+  command -v kind >/dev/null || die "kind not found; run ./install.sh first"
+  if kind get clusters 2>/dev/null | grep -qx "$CLUSTER"; then echo "cluster '$CLUSTER' already exists"; return; fi
+  kind create cluster --config "$ROOT/kind-cluster.yaml" --wait 5m
+  addons
+  say "Lab ready. Start with: cka start 1   (or: cka list)"
+}
+cluster_down() { kind delete cluster --name "$CLUSTER"; : >"$STATE/dirty"; rm -f "$STATE/current"; rm -rf "$STATE/exam"; }
+
+usage() { cat <<'EOF'
+cka: CKA practice lab
+
+Cluster
+  cka up | down | reset     create / delete / rebuild the 3-node lab cluster
+  cka addons                re-run post-create setup if it was interrupted
+  cka status                nodes and all pods
+
+Practice
+  cka list                  all questions by exam domain, with your progress
+  cka start [n|next|random] set up a question and print it (default: next unpassed)
+  cka show [n]              print the current (or given) question again
+  cka check [n]             grade the current (or given) question
+  cka solution [n]          print the reference solution
+  cka cleanup               tear down the current question / finished exam
+  cka progress reset        forget all progress
+
+Mock exam
+  cka exam [start] [n] [min]  n questions (default 16) weighted like the real exam, 120 min
+  cka exam status | grade | abort
+EOF
+}
+
+case "${1:-help}" in
+  up) cluster_up ;; down) cluster_down ;; reset) cluster_down; cluster_up ;; addons) addons ;;
+  status) kubectl get nodes -o wide; kubectl get pods -A ;;
+  list|ls) cmd_list ;;
+  cleanup) [[ -s $STATE/exam/ids ]] && die "an exam is in progress (cka exam grade | abort)"; cleanup_dirty; rm -f "$STATE/current"; echo "cleaned up" ;;
+  start) shift; cmd_start "$@" ;;
+  show) shift; show "$(pick "${1:-$(current)}")" ;;
+  check) shift; cmd_check "$@" ;;
+  solution) shift; d=$(qdir "$(pick "${1:-$(current)}")"); sed '/^source /d; 1{/^#!/d}' "$d/solution.sh" ;;
+  progress) [[ ${2:-} == reset ]] && { : >"$STATE/progress"; echo "progress cleared"; } || cmd_list ;;
+  exam) shift; cmd_exam "$@" ;;
+  ssh) docker exec -it "${2:-cka-control-plane}" bash -l ;;
+  help|-h|--help) usage ;;
+  *) usage; exit 1 ;;
+esac
